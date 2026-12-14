@@ -33,7 +33,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL: ${{ secrets.CHANNEL }}
           TMDB_KEY: ${{ secrets.TMDB_KEY }}
-          QUALITY: "720p"
+          QUALITY: "1080p"
           QUERY: ${{ inputs.query }}
           MAGNET: ${{ inputs.magnet }}
         run: python poster/post.py
