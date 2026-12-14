@@ -1,0 +1,6 @@
+dl/
+*.session
+*.session-journal
+__pycache__/
+*.pyc
+state.tmp
