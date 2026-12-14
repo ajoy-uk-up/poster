@@ -1,7 +1,1 @@
-{
-  "done": [
-    "60 Minutes S59E13 1080p HEVC x265-MeGusta"
-  ],
-  "sent": 1,
-  "fail": {}
-}
+state.json containing exactly {"done": [], "hashes": [], "sent": 0, "fail": {}}
