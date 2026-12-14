@@ -1,0 +1,46 @@
+name: post
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      query:
+        description: "Movie or series name"
+        required: false
+      magnet:
+        description: "Magnet or .torrent link"
+        required: false
+permissions:
+  contents: write
+concurrency:
+  group: post
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq aria2 ffmpeg
+      - run: pip install -q kurigram feedparser requests
+      - name: Run
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHANNEL: ${{ secrets.CHANNEL }}
+          TMDB_KEY: ${{ secrets.TMDB_KEY }}
+          QUALITY: "720p"
+          QUERY: ${{ inputs.query }}
+          MAGNET: ${{ inputs.magnet }}
+        run: python poster/post.py
+      - if: always()
+        run: |
+          git config user.name poster-bot
+          git config user.email bot@users.noreply.github.com
+          git add state.json || true
+          git commit -m "state $(date -u +%s)" || true
+          git push || true
