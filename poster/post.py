@@ -1,4 +1,4 @@
-import asyncio, json, os, re, subprocess, time
+import asyncio, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 import feedparser
@@ -9,7 +9,7 @@ from pyrogram.errors import FloodWait
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 TOKEN = os.environ["BOT_TOKEN"]
-CHANNEL = os.environ["CHANNEL"]
+CHANNEL = os.environ["CHANNEL"].strip()
 TMDB = os.environ.get("TMDB_KEY", "")
 QUALITY = os.environ.get("QUALITY", "1080p")
 MAX_MB = int(os.environ.get("MAX_MB", "1850"))
@@ -26,6 +26,7 @@ BAD = re.compile(r"\b(cam|hdcam|hdts|telesync|dvdscr|predvd|sample)\b", re.I)
 state = json.loads(STATE.read_text()) if STATE.exists() else {"done": [], "sent": 0, "fail": {}}
 state.setdefault("fail", {})
 START = time.time()
+ERRORS = 0
 
 def save():
     STATE.write_text(json.dumps(state, indent=2))
@@ -51,7 +52,7 @@ def magnet(ih, name):
 
 def score(name, seed, base=0):
     s = base + seed
-    if QUALITY in name.lower():
+    if QUALITY.lower() in name.lower():
         s += 8000
     return s
 
@@ -92,8 +93,7 @@ def series():
             continue
         if "720p" not in name and "1080p" not in name:
             continue
-        out.append({"title": name, "url": url, "seed": 100,
-                    "score": score(name, 100)})
+        out.append({"title": name, "url": url, "seed": 100, "score": score(name, 100)})
     print(f"episodes found: {len(out)}")
     return out
 
@@ -118,7 +118,10 @@ def download(url):
            "--file-allocation=none", "--bt-max-peers=80", "--bt-stop-timeout=420",
            "--lowest-speed-limit=20K", "--max-tries=2", "--timeout=40",
            "--summary-interval=60", "-d", str(DL), url]
-    subprocess.run(cmd, timeout=5400)
+    try:
+        subprocess.run(cmd, timeout=5400)
+    except subprocess.TimeoutExpired:
+        print("aria2 timeout")
     files = [f for f in DL.rglob("*") if f.suffix.lower() in VIDEO]
     if not files:
         return None
@@ -166,30 +169,68 @@ def split(f):
                     "-reset_timestamps", "1", str(tpl)],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     parts = sorted(f.parent.glob(f"{f.stem}__p*{f.suffix}"))
-    return parts or [f]
+    if not parts:
+        print("split failed, sending whole file")
+        return [f]
+    return parts
+
+async def send_part(app, p, m, i, n, poster):
+    cap_text = cap(m, p, i, n)
+    for attempt in range(5):
+        try:
+            kw = {"caption": cap_text, "file_name": p.name, "supports_streaming": True}
+            if poster and poster.exists() and i == 1 and attempt < 2:
+                kw["thumb"] = str(poster)
+            await app.send_document(CHANNEL, str(p), **kw)
+            print("part", i, "sent")
+            return True
+        except FloodWait as e:
+            print("flood wait", e.value)
+            await asyncio.sleep(e.value + 3)
+        except Exception as e:
+            print("upload", i, type(e).__name__, str(e)[:200])
+            await asyncio.sleep(8)
+    return False
 
 async def main():
-    forced = os.environ.get("MAGNET", "")
-    query = os.environ.get("QUERY", "")
-
-    if forced:
-        items = [{"title": forced.split("&dn=")[-1][:120] or "Manual", "url": forced}]
-    elif query:
-        try:
-            r = requests.get("https://apibay.org/q.php", params={"q": query, "cat": "207"}, timeout=30).json()
-        except Exception as e:
-            print("search fail:", e); return
-        r = [x for x in r if x.get("info_hash") and x["info_hash"] != "0" * 40][:3]
-        items = [{"title": x["name"], "url": magnet(x["info_hash"], x["name"])} for x in r]
-        if not items:
-            print("nothing found for", query); return
-    else:
-        items = pick()
-        if not items:
-            print("nothing new"); return
+    global ERRORS
+    forced = os.environ.get("MAGNET", "").strip()
+    query = os.environ.get("QUERY", "").strip()
 
     app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN)
     async with app:
+        me = await app.get_me()
+        print("bot:", me.username)
+        try:
+            chat = await app.get_chat(CHANNEL)
+            print("target:", chat.title, "|", chat.type)
+        except Exception as e:
+            print("CHANNEL FAILED:", type(e).__name__, str(e)[:200])
+            sys.exit(1)
+        try:
+            await app.send_message(CHANNEL, "setup test")
+            print("test message OK")
+        except Exception as e:
+            print("SEND FAILED:", type(e).__name__, str(e)[:200])
+            sys.exit(1)
+
+        if forced:
+            items = [{"title": forced.split("&dn=")[-1][:120] or "Manual", "url": forced}]
+        elif query:
+            try:
+                r = requests.get("https://apibay.org/q.php",
+                                 params={"q": query, "cat": "207"}, timeout=30).json()
+            except Exception as e:
+                print("search fail:", e); sys.exit(1)
+            r = [x for x in r if x.get("info_hash") and x["info_hash"] != "0" * 40][:3]
+            items = [{"title": x["name"], "url": magnet(x["info_hash"], x["name"])} for x in r]
+            if not items:
+                print("nothing found for", query); return
+        else:
+            items = pick()
+            if not items:
+                print("nothing new"); return
+
         for it in items:
             if time.time() - START > 4.5 * 3600:
                 print("time guard"); return
@@ -198,7 +239,7 @@ async def main():
             if not f:
                 print("download failed:", it["title"])
                 state["fail"][it["title"]] = state["fail"].get(it["title"], 0) + 1
-                save(); continue
+                save(); ERRORS += 1; continue
 
             m = tmdb(it["title"]) or {}
             poster = DL / "_p.jpg"
@@ -207,25 +248,26 @@ async def main():
                 except Exception: pass
 
             parts = split(f)
-            print(f"uploading {len(parts)} part(s)")
+            print(f"uploading {len(parts)} part(s), total {human(f.stat().st_size)}")
+            ok = True
             for i, p in enumerate(parts, 1):
-                for _ in range(5):
-                    try:
-                        await app.send_document(
-                            CHANNEL, str(p), caption=cap(m, p, i, len(parts)),
-                            file_name=p.name, supports_streaming=True,
-                            thumb=str(poster) if poster.exists() and i == 1 else None)
-                        break
-                    except FloodWait as e:
-                        await asyncio.sleep(e.value + 3)
-                    except Exception as e:
-                        print("upload", e); await asyncio.sleep(10)
+                if not await send_part(app, p, m, i, len(parts), poster):
+                    ok = False
+                    break
                 await asyncio.sleep(2)
                 p.unlink(missing_ok=True)
             f.unlink(missing_ok=True)
-            state["done"].append(it["title"])
-            state["sent"] += 1
-            save()
-            print("posted:", it["title"])
+
+            if ok:
+                state["done"].append(it["title"])
+                state["sent"] += 1
+                save()
+                print("posted:", it["title"])
+            else:
+                print("upload failed, will retry next run")
+                ERRORS += 1
+
+    if ERRORS:
+        sys.exit(1)
 
 asyncio.run(main())
