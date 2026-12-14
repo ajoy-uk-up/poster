@@ -15,118 +15,233 @@ QUALITY = os.environ.get("QUALITY", "1080p")
 MAX_MB = int(os.environ.get("MAX_MB", "1850"))
 SERIES = os.environ.get("SERIES", "1") == "1"
 LIMIT = int(os.environ.get("LIMIT", "1"))
+MIN_SEED = int(os.environ.get("MIN_SEED", "60"))
+MIN_MB = int(os.environ.get("MIN_MB", "700"))
+MAX_GB = int(os.environ.get("MAX_GB", "8"))
+BUDGET = float(os.environ.get("TIME_BUDGET_H", "4.5")) * 3600
 
-STATE = Path("state.json")
-DL = Path("dl")
-VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm"}
-JUNK = re.compile(r"\[[^\]]*\]|\([^)]*\)|\.(mkv|mp4|avi|mov)$", re.I)
-TAGS = re.compile(r"\b(1080p|720p|2160p|4k|x264|x265|hevc|bluray|webrip|web-dl|hdrip|brrip|aac|dts|ddp?5\.1|10bit|hindi|dual|esub|esubs|hq|proper|repack|yts|mx)\b", re.I)
-BAD = re.compile(r"\b(cam|hdcam|hdts|telesync|dvdscr|predvd|sample)\b", re.I)
+ROOT = Path(__file__).resolve().parent
+STATE = ROOT / "state.json"
+DL = ROOT / "dl"
+SESSION = ROOT / "session"
 
-state = json.loads(STATE.read_text()) if STATE.exists() else {"done": [], "sent": 0, "fail": {}}
+VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts", ".m2ts"}
+ARCHIVE = {".rar", ".zip", ".7z", ".r00"}
+UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
+JUNK = re.compile(r"\[[^\]]*\]|\([^)]*\)|\.(mkv|mp4|avi|mov|m4v|webm|ts|rar|zip|7z)$", re.I)
+TAGS = re.compile(
+    r"\b(1080p|720p|2160p|480p|4k|uhd|x264|x265|h\.?264|h\.?265|hevc|avc|bluray|blu-ray|"
+    r"webrip|web-dl|webdl|hdrip|brrip|dvdrip|remux|aac|ac3|eac3|dts(-hd)?|truehd|atmos|"
+    r"ddp?5\.1|dd\+?5\.1|ddp?7\.1|10bit|8bit|hindi|dual|esub|esubs|hq|proper|repack|"
+    r"extended|unrated|internal|yts|yify|mx|psa|rarbg)\b", re.I)
+BAD = re.compile(r"\b(cam|hdcam|hdts|telesync|tsrip|dvdscr|predvd|sample|screener)\b", re.I)
+
+TRACKERS = ",".join([
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.dler.org:6969/announce",
+])
+
+DL.mkdir(exist_ok=True)
+SESSION.mkdir(exist_ok=True)
+
+if STATE.exists():
+    try:
+        state = json.loads(STATE.read_text())
+    except Exception:
+        state = {}
+else:
+    state = {}
+state.setdefault("done", [])
+state.setdefault("hashes", [])
+state.setdefault("sent", 0)
 state.setdefault("fail", {})
+
 START = time.time()
 ERRORS = 0
 
+
 def save():
-    STATE.write_text(json.dumps(state, indent=2))
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2))
+    tmp.replace(STATE)
+
 
 def clean(n):
-    n = JUNK.sub(" ", n).replace(".", " ").replace("_", " ")
+    n = JUNK.sub(" ", n).replace(".", " ").replace("_", " ").replace("-", " ")
     n = TAGS.sub(" ", n)
     n = re.sub(r"\b(19|20)\d{2}\b", " ", n)
     return re.sub(r"\s+", " ", n).strip() or "Untitled"
 
+
 def human(b):
-    for u in ("B", "KB", "MB", "GB"):
+    for u in ("B", "KB", "MB", "GB", "TB"):
         if b < 1024:
-            return f"{b:.0f} {u}"
+            return f"{b:.1f} {u}" if u in ("KB", "MB", "GB", "TB") else f"{b:.0f} {u}"
         b /= 1024
-    return f"{b:.1f} TB"
+    return f"{b:.1f} PB"
+
 
 def magnet(ih, name):
-    return (f"magnet:?xt=urn:btih:{ih}&dn={name}"
-            "&tr=udp://tracker.opentrackr.org:1337/announce"
-            "&tr=udp://open.stealth.si:80/announce"
-            "&tr=udp://tracker.torrent.eu.org:451/announce")
+    return f"magnet:?xt=urn:btih:{ih}&dn={requests.utils.quote(name)}&tr={TRACKERS.replace(',', '&tr=')}"
+
 
 def score(name, seed, base=0):
-    s = base + seed
+    s = base + min(seed, 600) * 4
     if QUALITY.lower() in name.lower():
         s += 8000
+    if re.search(r"\b(bluray|remux)\b", name, re.I):
+        s += 300
     return s
 
+
+def biggest_video(root):
+    files = [f for f in root.rglob("*") if f.is_file() and f.suffix.lower() in VIDEO]
+    return max(files, key=lambda x: x.stat().st_size) if files else None
+
+
 def movies():
-    try:
-        data = requests.get("https://apibay.org/precompiled/data_top100_207.json", timeout=30).json()
-    except Exception as e:
-        print("apibay fail:", e); return []
     out = []
+    try:
+        r = requests.get("https://apibay.org/precompiled/data_top100_207.json",
+                         timeout=30, headers=UA)
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, list):
+            raise ValueError("not a list")
+    except Exception as e:
+        print("apibay fail:", type(e).__name__, str(e)[:120])
+        return []
     for t in data:
-        ih = t.get("info_hash", "")
+        ih = (t.get("info_hash") or "").lower()
         if not ih or ih == "0" * 40:
             continue
-        name = t["name"]
-        if BAD.search(name):
+        name = t.get("name") or ""
+        if not name or BAD.search(name):
             continue
-        size = int(t.get("size") or 0)
-        seed = int(t.get("seeders") or 0)
-        if seed < 40 or size < 150 * 1024 * 1024 or size > 9 * 1024 * 1024 * 1024:
+        try:
+            size = int(t.get("size") or 0)
+            seed = int(t.get("seeders") or 0)
+        except ValueError:
             continue
-        out.append({"title": name, "url": magnet(ih, name), "seed": seed,
-                    "score": score(name, seed, 3000)})
-    print(f"movies found: {len(out)}")
+        if seed < MIN_SEED or size < MIN_MB * 1024 * 1024 or size > MAX_GB * 1024 ** 3:
+            continue
+        pen = int(max(0.0, size / 1024 ** 3 - 2.5) * 400)
+        out.append({"title": name, "hash": ih, "url": magnet(ih, name), "seed": seed,
+                    "score": score(name, seed, 3000) - pen})
+    print("movies found:", len(out))
     return out
+
 
 def series():
     if not SERIES:
         return []
-    try:
-        feed = feedparser.parse("https://eztvx.to/ezrss.xml", agent="Mozilla/5.0")
-    except Exception as e:
-        print("eztv fail:", e); return []
+    feed = None
+    for host in ("eztvx.to", "eztv.re", "eztv.wf"):
+        try:
+            f = feedparser.parse(f"https://{host}/ezrss.xml", agent=UA["User-Agent"])
+            if f.entries:
+                feed = f
+                break
+        except Exception as e:
+            print("eztv", host, type(e).__name__)
+    if not feed:
+        print("eztv fail: no entries")
+        return []
     out = []
     for e in feed.entries:
-        name = e.get("title", "")
+        name = e.get("title") or ""
         url = e.get("torrent_magneturi") or ""
         if not name or not url or BAD.search(name):
             continue
-        if "720p" not in name and "1080p" not in name:
+        if "720p" not in name and "1080p" not in name and "2160p" not in name:
             continue
-        out.append({"title": name, "url": url, "seed": 100, "score": score(name, 100)})
-    print(f"episodes found: {len(out)}")
+        ih = ""
+        m = re.search(r"btih:([0-9a-fA-F]{40})", url)
+        if m:
+            ih = m.group(1).lower()
+        out.append({"title": name, "hash": ih, "url": url, "seed": 100, "score": score(name, 100)})
+    print("episodes found:", len(out))
     return out
+
 
 def pick():
     pool = movies() + series()
+    if not pool:
+        return []
+    done = set(state["done"])
+    hashes = set(state["hashes"])
     seen, out = set(), []
     for c in sorted(pool, key=lambda x: x["score"], reverse=True):
         key = clean(c["title"]).lower()
-        if key in seen:
+        if not key or key in seen:
             continue
         seen.add(key)
-        if c["title"] in state["done"] or state["fail"].get(c["title"], 0) >= 2:
+        if c["title"] in done or c.get("hash") in hashes:
+            continue
+        if state["fail"].get(c["title"], 0) >= 2:
             continue
         out.append(c)
         if len(out) >= LIMIT:
             break
     return out
 
+
+def extract(f):
+    out = f.parent / (f.stem + "_x")
+    out.mkdir(exist_ok=True)
+    for cmd in (["7z", "x", "-y", f"-o{out}", str(f)],
+                ["unrar", "x", "-y", str(f), str(out) + "/"]):
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1800)
+            if r.returncode == 0 and biggest_video(out):
+                return out
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
 def download(url):
-    DL.mkdir(exist_ok=True)
+    for old in DL.glob("*"):
+        if old.is_file():
+            old.unlink(missing_ok=True)
     cmd = ["aria2c", "-x", "16", "-s", "16", "-k", "1M", "--seed-time=0",
-           "--file-allocation=none", "--bt-max-peers=80", "--bt-stop-timeout=420",
+           "--file-allocation=none", "--bt-max-peers=80", "--bt-stop-timeout=300",
+           "--bt-tracker-connect-timeout=10", "--bt-timeout=30",
+           "--enable-dht=true", "--bt-enable-lpd=true", f"--bt-tracker={TRACKERS}",
            "--lowest-speed-limit=20K", "--max-tries=2", "--timeout=40",
-           "--summary-interval=60", "-d", str(DL), url]
+           "--summary-interval=60", "--console-log-level=warn",
+           "-d", str(DL), url]
     try:
-        subprocess.run(cmd, timeout=5400)
+        r = subprocess.run(cmd, timeout=3600)
+        if r.returncode != 0:
+            print("aria2 exit:", r.returncode)
     except subprocess.TimeoutExpired:
         print("aria2 timeout")
-    files = [f for f in DL.rglob("*") if f.suffix.lower() in VIDEO]
-    if not files:
+    except FileNotFoundError:
+        print("aria2 NOT INSTALLED")
         return None
-    f = max(files, key=lambda x: x.stat().st_size)
-    return f if f.stat().st_size > 100 * 1024 * 1024 else None
+
+    f = biggest_video(DL)
+    if not f:
+        arch = [x for x in DL.rglob("*") if x.is_file() and x.suffix.lower() in ARCHIVE]
+        if arch:
+            src = max(arch, key=lambda x: x.stat().st_size)
+            d = extract(src)
+            if d:
+                src.unlink(missing_ok=True)
+                f = biggest_video(d)
+    if not f:
+        print("no video file after download")
+        return None
+    if f.stat().st_size < 100 * 1024 * 1024:
+        print("too small:", human(f.stat().st_size))
+        return None
+    return f
+
 
 def tmdb(name):
     if not TMDB:
@@ -148,126 +263,54 @@ def tmdb(name):
                 "runtime": det.get("runtime") or 0,
                 "poster": f"https://image.tmdb.org/t/p/w500{d['poster_path']}" if d.get("poster_path") else None}
     except Exception as e:
-        print("tmdb", e); return {}
+        print("tmdb:", type(e).__name__)
+        return {}
+
+
+def fetch_poster(url):
+    p = DL / "_p.jpg"
+    if not url:
+        return None
+    try:
+        r = requests.get(url, timeout=25, headers=UA)
+        if r.status_code != 200 or len(r.content) < 2000 or not r.content[:3] == b"\xff\xd8\xff":
+            return None
+        if len(r.content) > 195_000:
+            return None
+        p.write_bytes(r.content)
+        return p
+    except Exception:
+        return None
+
 
 def cap(m, f, i, n):
-    b = [f"**{m.get('title') or clean(f.name)}**" + (f" ({m['year']})" if m.get("year") else "")]
-    if m.get("rating"): b.append(f"Rating {m['rating']}/10")
-    if m.get("genres"): b.append(" | ".join(m["genres"]))
-    if m.get("runtime"): b.append(f"{m['runtime']} min")
+    title = m.get("title") or clean(f.name)
+    b = [title + (f" ({m['year']})" if m.get("year") else "")]
+    if m.get("rating"):
+        b.append(f"Rating {m['rating']}/10")
+    if m.get("genres"):
+        b.append(" | ".join(m["genres"]))
+    if m.get("runtime"):
+        b.append(f"{m['runtime']} min")
     b.append(f"{QUALITY} | {human(f.stat().st_size)}")
-    if n > 1: b.append(f"Part {i}/{n}")
-    b.append("_" + " ".join("#" + w for w in re.findall(r"\w+", m.get("title") or "movie")[:3]) + "_")
-    return "\n".join(b)
+    if n > 1:
+        b.append(f"Part {i}/{n}")
+    tags = re.findall(r"[A-Za-z0-9]+", title)[:3]
+    if tags:
+        b.append(" ".join("#" + w for w in tags))
+    return "\n".join(b)[:1024]
+
 
 def split(f):
-    if f.stat().st_size <= MAX_MB * 1024 * 1024:
+    limit = MAX_MB * 1024 * 1024
+    if f.stat().st_size <= limit:
         return [f]
     tpl = f.parent / f"{f.stem}__p%03d{f.suffix}"
-    subprocess.run(["ffmpeg", "-y", "-i", str(f), "-c", "copy", "-map", "0",
-                    "-f", "segment", "-segment_size", f"{MAX_MB}M",
-                    "-reset_timestamps", "1", str(tpl)],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    parts = sorted(f.parent.glob(f"{f.stem}__p*{f.suffix}"))
-    if not parts:
-        print("split failed, sending whole file")
-        return [f]
-    return parts
-
-async def send_part(app, p, m, i, n, poster):
-    cap_text = cap(m, p, i, n)
-    for attempt in range(5):
-        try:
-            kw = {"caption": cap_text, "file_name": p.name, "supports_streaming": True}
-            if poster and poster.exists() and i == 1 and attempt < 2:
-                kw["thumb"] = str(poster)
-            await app.send_document(CHANNEL, str(p), **kw)
-            print("part", i, "sent")
-            return True
-        except FloodWait as e:
-            print("flood wait", e.value)
-            await asyncio.sleep(e.value + 3)
-        except Exception as e:
-            print("upload", i, type(e).__name__, str(e)[:200])
-            await asyncio.sleep(8)
-    return False
-
-async def main():
-    global ERRORS
-    forced = os.environ.get("MAGNET", "").strip()
-    query = os.environ.get("QUERY", "").strip()
-
-    app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN)
-    async with app:
-        me = await app.get_me()
-        print("bot:", me.username)
-        try:
-            chat = await app.get_chat(CHANNEL)
-            print("target:", chat.title, "|", chat.type)
-        except Exception as e:
-            print("CHANNEL FAILED:", type(e).__name__, str(e)[:200])
-            sys.exit(1)
-        try:
-            await app.send_message(CHANNEL, "setup test")
-            print("test message OK")
-        except Exception as e:
-            print("SEND FAILED:", type(e).__name__, str(e)[:200])
-            sys.exit(1)
-
-        if forced:
-            items = [{"title": forced.split("&dn=")[-1][:120] or "Manual", "url": forced}]
-        elif query:
-            try:
-                r = requests.get("https://apibay.org/q.php",
-                                 params={"q": query, "cat": "207"}, timeout=30).json()
-            except Exception as e:
-                print("search fail:", e); sys.exit(1)
-            r = [x for x in r if x.get("info_hash") and x["info_hash"] != "0" * 40][:3]
-            items = [{"title": x["name"], "url": magnet(x["info_hash"], x["name"])} for x in r]
-            if not items:
-                print("nothing found for", query); return
-        else:
-            items = pick()
-            if not items:
-                print("nothing new"); return
-
-        for it in items:
-            if time.time() - START > 4.5 * 3600:
-                print("time guard"); return
-            print("downloading:", it["title"][:90])
-            f = download(it["url"])
-            if not f:
-                print("download failed:", it["title"])
-                state["fail"][it["title"]] = state["fail"].get(it["title"], 0) + 1
-                save(); ERRORS += 1; continue
-
-            m = tmdb(it["title"]) or {}
-            poster = DL / "_p.jpg"
-            if m.get("poster"):
-                try: poster.write_bytes(requests.get(m["poster"], timeout=25).content)
-                except Exception: pass
-
-            parts = split(f)
-            print(f"uploading {len(parts)} part(s), total {human(f.stat().st_size)}")
-            ok = True
-            for i, p in enumerate(parts, 1):
-                if not await send_part(app, p, m, i, len(parts), poster):
-                    ok = False
-                    break
-                await asyncio.sleep(2)
-                p.unlink(missing_ok=True)
-            f.unlink(missing_ok=True)
-
-            if ok:
-                state["done"].append(it["title"])
-                state["sent"] += 1
-                save()
-                print("posted:", it["title"])
-            else:
-                print("upload failed, will retry next run")
-                ERRORS += 1
-
-    if ERRORS:
-        sys.exit(1)
-
-asyncio.run(main())
+    try:
+        subprocess.run(["ffmpeg", "-y", "-i", str(f), "-map", "0:v:0", "-map", "0:a:0?",
+                        "-c", "copy", "-f", "segment", "-segment_size", f"{MAX_MB}M",
+                        "-reset_timestamps", "1", str(tpl)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3600)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        print("ffmpeg:", type(e).__name__)
+    parts = sorted(f.parent.glob(f"{f.stem}__p*{
