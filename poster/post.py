@@ -48,7 +48,10 @@ TRACKERS = [
     "udp://open.dstud.io:6969/announce",
 ]
 
-state = json.loads(STATE.read_text()) if STATE.exists() else {"done": [], "sent": 0, "fail": {}}
+try:
+    state = json.loads(STATE.read_text())
+except Exception:
+    state = {"done": [], "sent": 0, "fail": {}}
 state.setdefault("fail", {})
 START = time.time()
 ERRORS = 0
