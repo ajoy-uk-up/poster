@@ -61,7 +61,7 @@ jobs:
           LIMIT: ${{ github.event.inputs.limit || '1' }}
           MAGNET: ${{ github.event.inputs.magnet }}
           QUERY: ${{ github.event.inputs.query }}
-        run: python post.py
+        run: python poster/post.py
 
       - name: persist state
         if: always()
