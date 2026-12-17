@@ -1,319 +1,64 @@
-import asyncio, json, os, re, shutil, subprocess, sys, time
-from pathlib import Path
-
-import feedparser
-import requests
-from pyrogram import Client
-from pyrogram.errors import FloodWait
-
-API_ID = int(os.environ["API_ID"])
-API_HASH = os.environ["API_HASH"]
-TOKEN = os.environ["BOT_TOKEN"]
-CHANNEL = os.environ["CHANNEL"].strip()
-TMDB = os.environ.get("TMDB_KEY", "")
-QUALITY = os.environ.get("QUALITY", "1080p")
-MAX_MB = int(os.environ.get("MAX_MB", "1500"))
-SERIES = os.environ.get("SERIES", "1") == "1"
-LIMIT = int(os.environ.get("LIMIT", "3"))
-
-STATE = Path("state.json")
-DL = Path("dl")
-VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm"}
-JUNK = re.compile(r"\[[^\]]*\]|\([^)]*\)|\.(mkv|mp4|avi|mov)$", re.I)
-TAGS = re.compile(r"\b(1080p|720p|2160p|4k|x264|x265|hevc|bluray|webrip|web-dl|hdrip|brrip|aac|dts|ddp?5\.1|10bit|hindi|dual|esub|esubs|hq|proper|repack|yts|mx)\b", re.I)
-BAD = re.compile(r"\b(cam|hdcam|hdts|telesync|dvdscr|predvd|sample)\b", re.I)
-IH = re.compile(r"btih:([A-Fa-f0-9]{40}|[A-Za-z2-7]{32})")
-
-TRACKERS = [
-    "udp://tracker.opentrackr.org:1337/announce",
-    "udp://open.stealth.si:80/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
-    "udp://open.demonii.com:1337/announce",
-    "udp://tracker.dler.org:6969/announce",
-    "udp://exodus.desync.com:6969/announce",
-    "udp://tracker.openbittorrent.com:6969/announce",
-    "http://tracker.openbittorrent.com:80/announce",
-    "http://tracker.opentrackr.org:1337/announce",
-    "https://tracker1.520.jp:443/announce",
-    "udp://tracker.theoks.net:6969/announce",
-    "udp://tracker.bittor.pw:1337/announce",
-    "udp://open.dstud.io:6969/announce",
-]
-
-state = json.loads(STATE.read_text()) if STATE.exists() else {"done": [], "sent": 0, "fail": {}}
-state.setdefault("fail", {})
-START = time.time()
-ERRORS = 0
-
-def save():
-    STATE.write_text(json.dumps(state, indent=2))
-
-def clean(n):
-    n = JUNK.sub(" ", n).replace(".", " ").replace("_", " ")
-    n = TAGS.sub(" ", n)
-    n = re.sub(r"\b(19|20)\d{2}\b", " ", n)
-    return re.sub(r"\s+", " ", n).strip() or "Untitled"
-
-def human(b):
-    for u in ("B", "KB", "MB", "GB"):
-        if b < 1024:
-            return f"{b:.0f} {u}"
-        b /= 1024
-    return f"{b:.1f} TB"
-
-def magnet(ih, name):
-    return "magnet:?xt=urn:btih:" + ih + "&dn=" + name + "".join("&tr=" + t for t in TRACKERS)
-
-def score(name, seed, base=0):
-    s = base + seed
-    if QUALITY.lower() in name.lower():
-        s += 8000
-    return s
-
-def movies():
-    try:
-        data = requests.get("https://apibay.org/precompiled/data_top100_207.json", timeout=30).json()
-    except Exception as e:
-        print("apibay fail:", e); return []
-    out = []
-    for t in data:
-        ih = t.get("info_hash", "").upper()
-        if not ih or ih == "0" * 40:
-            continue
-        name = t["name"]
-        if BAD.search(name):
-            continue
-        size = int(t.get("size") or 0)
-        seed = int(t.get("seeders") or 0)
-        if seed < 40 or size < 150 * 1024 * 1024 or size > 9 * 1024 * 1024 * 1024:
-            continue
-        out.append({"title": name, "ih": ih, "url": magnet(ih, name),
-                    "seed": seed, "score": score(name, seed, 3000)})
-    print(f"movies found: {len(out)}")
-    return out
-
-def series():
-    if not SERIES:
-        return []
-    try:
-        feed = feedparser.parse("https://eztvx.to/ezrss.xml", agent="Mozilla/5.0")
-    except Exception as e:
-        print("eztv fail:", e); return []
-    out = []
-    for e in feed.entries:
-        name = e.get("title", "")
-        url = e.get("torrent_magneturi") or ""
-        if not name or not url or BAD.search(name):
-            continue
-        if "720p" not in name and "1080p" not in name:
-            continue
-        m = IH.search(url)
-        out.append({"title": name, "ih": m.group(1).upper() if m else "",
-                    "url": url, "seed": 100, "score": score(name, 100)})
-    print(f"episodes found: {len(out)}")
-    return out
-
-def pick():
-    pool = movies() + series()
-    seen, out = set(), []
-    for c in sorted(pool, key=lambda x: x["score"], reverse=True):
-        key = clean(c["title"]).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        if c["title"] in state["done"] or state["fail"].get(c["title"], 0) >= 2:
-            continue
-        out.append(c)
-        if len(out) >= LIMIT:
-            break
-    return out
-
-def download(item):
-    DL.mkdir(exist_ok=True)
-    src = item.get("url", "")
-    ih = item.get("ih", "")
-    if ih:
-        try:
-            r = requests.get(f"https://itorrents.org/torrent/{ih}.torrent", timeout=30)
-            if r.status_code == 200 and len(r.content) > 500:
-                tf = DL / f"{ih}.torrent"
-                tf.write_bytes(r.content)
-                src = str(tf)
-                print("torrent file fetched, trackers embedded")
-            else:
-                print("itorrents empty, using magnet")
-        except Exception as e:
-            print("itorrents fail:", type(e).__name__, "using magnet")
-    cmd = ["aria2c", "-x", "16", "-s", "16", "-k", "1M", "--seed-time=0",
-           "--file-allocation=none", "--bt-max-peers=100", "--bt-stop-timeout=300",
-           "--lowest-speed-limit=20K", "--max-tries=2", "--timeout=40",
-           "--enable-dht=true", "--bt-enable-lpd=true", "--enable-peer-exchange=true",
-           "--bt-tracker-connect-timeout=15", "--bt-tracker-timeout=15",
-           "--summary-interval=60", "-d", str(DL), src]
-    try:
-        subprocess.run(cmd, timeout=5400)
-    except subprocess.TimeoutExpired:
-        print("aria2 timeout")
-    if list(DL.glob("*.aria2")):
-        print("download incomplete")
-        return None
-    files = [f for f in DL.rglob("*") if f.suffix.lower() in VIDEO]
-    if not files:
-        return None
-    f = max(files, key=lambda x: x.stat().st_size)
-    return f if f.stat().st_size > 100 * 1024 * 1024 else None
-
-def tmdb(name):
-    if not TMDB:
-        return {}
-    tv = bool(re.search(r"s\d{1,2}\s?e\d{1,2}", name, re.I))
-    kind = "tv" if tv else "movie"
-    try:
-        r = requests.get(f"https://api.themoviedb.org/3/search/{kind}",
-                         params={"api_key": TMDB, "query": clean(name)}, timeout=25).json()
-        if not r.get("results"):
-            return {}
-        d = r["results"][0]
-        det = requests.get(f"https://api.themoviedb.org/3/{kind}/{d['id']}",
-                           params={"api_key": TMDB}, timeout=25).json()
-        return {"title": d.get("title") or d.get("name"),
-                "year": (d.get("release_date") or d.get("first_air_date") or "")[:4],
-                "rating": round(d.get("vote_average") or 0, 1),
-                "genres": [g["name"] for g in det.get("genres", [])[:3]],
-                "runtime": det.get("runtime") or 0,
-                "poster": f"https://image.tmdb.org/t/p/w500{d['poster_path']}" if d.get("poster_path") else None}
-    except Exception as e:
-        print("tmdb", e); return {}
-
-def cap(m, f, i, n):
-    b = [m.get("title") or clean(f.name)]
-    if m.get("year"): b[0] += f" ({m['year']})"
-    if m.get("rating"): b.append(f"Rating: {m['rating']}/10")
-    if m.get("genres"): b.append(" | ".join(m["genres"]))
-    if m.get("runtime"): b.append(f"{m['runtime']} min")
-    b.append(f"{QUALITY} | {human(f.stat().st_size)}")
-    if n > 1: b.append(f"Part {i}/{n}")
-    b.append(" ".join("#" + w for w in re.findall(r"\w+", m.get("title") or "movie")[:3]))
-    return "\n".join(b)
-
-def split(f):
-    if f.stat().st_size <= MAX_MB * 1024 * 1024:
-        return [f]
-    print("splitting big file...")
-    tpl = f.parent / f"{f.stem}__p%03d{f.suffix}"
-    subprocess.run(["ffmpeg", "-y", "-i", str(f), "-c", "copy", "-map", "0",
-                    "-f", "segment", "-segment_size", f"{MAX_MB}M",
-                    "-reset_timestamps", "1", str(tpl)],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    parts = sorted(f.parent.glob(f"{f.stem}__p*{f.suffix}"))
-    if not parts:
-        print("split failed, sending whole file")
-        return [f]
-    print("parts:", len(parts))
-    return parts
-
-async def send_part(app, p, m, i, n, poster):
-    cap_text = cap(m, p, i, n)
-    for attempt in range(6):
-        kw = {"caption": cap_text, "file_name": p.name, "supports_streaming": True}
-        if attempt < 2 and poster and poster.exists() and i == 1:
-            kw["thumb"] = str(poster)
-        if attempt >= 4:
-            kw.pop("caption", None)
-        try:
-            await app.send_document(CHANNEL, str(p), **kw)
-            print("part", i, "sent")
-            return True
-        except FloodWait as e:
-            print("flood wait", e.value)
-            await asyncio.sleep(e.value + 3)
-        except Exception as e:
-            print("upload", i, "attempt", attempt + 1, type(e).__name__, str(e)[:200])
-            await asyncio.sleep(8)
-    return False
-
-async def main():
-    global ERRORS
-    forced = os.environ.get("MAGNET", "").strip()
-    query = os.environ.get("QUERY", "").strip()
-
-    print("disk free:", human(shutil.disk_usage("/").free))
-
-    app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN, parse_mode=None)
-    async with app:
-        me = await app.get_me()
-        print("bot:", me.username)
-        try:
-            chat = await app.get_chat(CHANNEL)
-            print("target:", chat.title, "|", chat.type)
-        except Exception as e:
-            print("CHANNEL FAILED:", type(e).__name__, str(e)[:200])
-            sys.exit(1)
-        try:
-            await app.send_message(CHANNEL, "setup test")
-            print("test message OK")
-        except Exception as e:
-            print("SEND FAILED:", type(e).__name__, str(e)[:200])
-            sys.exit(1)
-
-        if forced:
-            m = IH.search(forced)
-            items = [{"title": forced.split("&dn=")[-1][:120] or "Manual",
-                      "ih": m.group(1).upper() if m else "", "url": forced}]
-        elif query:
-            try:
-                r = requests.get("https://apibay.org/q.php",
-                                 params={"q": query, "cat": "207"}, timeout=30).json()
-            except Exception as e:
-                print("search fail:", e); sys.exit(1)
-            r = [x for x in r if x.get("info_hash") and x["info_hash"] != "0" * 40][:3]
-            items = [{"title": x["name"], "ih": x["info_hash"].upper(),
-                      "url": magnet(x["info_hash"].upper(), x["name"])} for x in r]
-            if not items:
-                print("nothing found for", query); return
-        else:
-            items = pick()
-            if not items:
-                print("nothing new"); return
-
-        for it in items:
-            if time.time() - START > 4.5 * 3600:
-                print("time guard"); return
-            print("downloading:", it["title"][:90])
-            f = download(it)
-            if not f:
-                print("download failed:", it["title"])
-                state["fail"][it["title"]] = state["fail"].get(it["title"], 0) + 1
-                save(); ERRORS += 1; continue
-
-            print("downloaded:", human(f.stat().st_size))
-            m = tmdb(it["title"]) or {}
-            poster = DL / "_p.jpg"
-            if m.get("poster"):
-                try: poster.write_bytes(requests.get(m["poster"], timeout=25).content)
-                except Exception: pass
-
-            parts = split(f)
-            print(f"uploading {len(parts)} part(s)")
-            ok = True
-            for i, p in enumerate(parts, 1):
-                if not await send_part(app, p, m, i, len(parts), poster):
-                    ok = False
-                    break
-                await asyncio.sleep(2)
-                p.unlink(missing_ok=True)
-            f.unlink(missing_ok=True)
-
-            if ok:
-                state["done"].append(it["title"])
-                state["sent"] += 1
-                save()
-                print("posted:", it["title"])
-                break
-            print("upload failed for this title, trying next")
-            ERRORS += 1
-
-    if ERRORS:
-        sys.exit(1)
-
-asyncio.run(main())
+name: post
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      magnet:
+        description: "Exact magnet to post"
+        required: false
+      query:
+        description: "Search term (apibay, movie category)"
+        required: false
+      limit:
+        description: "How many items"
+        required: false
+        default: "1"
+concurrency:
+  group: poster
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: install binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends aria2 ffmpeg
+          aria2c --version | head -1
+          ffmpeg -version | head -1
+      - name: install python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install kurigram libtorrent feedparser requests
+      - name: run
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHANNEL: ${{ secrets.CHANNEL }}
+          TMDB_KEY: ${{ secrets.TMDB_KEY }}
+          QUALITY: "1080p"
+          MAX_MB: "1800"
+          SERIES: "1"
+          LIMIT: ${{ github.event.inputs.limit || '1' }}
+          MAGNET: ${{ github.event.inputs.magnet }}
+          QUERY: ${{ github.event.inputs.query }}
+        run: python poster/post.py
+      - name: persist state
+        if: always()
+        run: |
+          git config user.name "poster-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add state.json
+          git commit -m "state $(date -u +%FT%TZ)" || echo "no state change"
+          git push
