@@ -13,7 +13,7 @@ on:
       limit:
         description: "How many items"
         required: false
-        default: "1"
+        default: "3"
 concurrency:
   group: poster
   cancel-in-progress: false
@@ -39,7 +39,7 @@ jobs:
       - name: install python deps
         run: |
           python -m pip install --upgrade pip
-          pip install kurigram libtorrent feedparser requests
+          pip install kurigram tgcrypto libtorrent feedparser requests
       - name: run
         env:
           API_ID: ${{ secrets.API_ID }}
@@ -50,7 +50,7 @@ jobs:
           QUALITY: "1080p"
           MAX_MB: "1800"
           SERIES: "1"
-          LIMIT: ${{ github.event.inputs.limit || '1' }}
+          LIMIT: ${{ github.event.inputs.limit || '3' }}
           MAGNET: ${{ github.event.inputs.magnet }}
           QUERY: ${{ github.event.inputs.query }}
         run: python poster/post.py
