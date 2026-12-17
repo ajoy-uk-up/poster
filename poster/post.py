@@ -22,6 +22,23 @@ VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm"}
 JUNK = re.compile(r"\[[^\]]*\]|\([^)]*\)|\.(mkv|mp4|avi|mov)$", re.I)
 TAGS = re.compile(r"\b(1080p|720p|2160p|4k|x264|x265|hevc|bluray|webrip|web-dl|hdrip|brrip|aac|dts|ddp?5\.1|10bit|hindi|dual|esub|esubs|hq|proper|repack|yts|mx)\b", re.I)
 BAD = re.compile(r"\b(cam|hdcam|hdts|telesync|dvdscr|predvd|sample)\b", re.I)
+IH = re.compile(r"btih:([A-Fa-f0-9]{40}|[A-Za-z2-7]{32})")
+
+TRACKERS = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "http://tracker.openbittorrent.com:80/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+    "https://tracker1.520.jp:443/announce",
+    "udp://tracker.theoks.net:6969/announce",
+    "udp://tracker.bittor.pw:1337/announce",
+    "udp://open.dstud.io:6969/announce",
+]
 
 state = json.loads(STATE.read_text()) if STATE.exists() else {"done": [], "sent": 0, "fail": {}}
 state.setdefault("fail", {})
@@ -45,10 +62,7 @@ def human(b):
     return f"{b:.1f} TB"
 
 def magnet(ih, name):
-    return (f"magnet:?xt=urn:btih:{ih}&dn={name}"
-            "&tr=udp://tracker.opentrackr.org:1337/announce"
-            "&tr=udp://open.stealth.si:80/announce"
-            "&tr=udp://tracker.torrent.eu.org:451/announce")
+    return "magnet:?xt=urn:btih:" + ih + "&dn=" + name + "".join("&tr=" + t for t in TRACKERS)
 
 def score(name, seed, base=0):
     s = base + seed
@@ -63,7 +77,7 @@ def movies():
         print("apibay fail:", e); return []
     out = []
     for t in data:
-        ih = t.get("info_hash", "")
+        ih = t.get("info_hash", "").upper()
         if not ih or ih == "0" * 40:
             continue
         name = t["name"]
@@ -73,8 +87,8 @@ def movies():
         seed = int(t.get("seeders") or 0)
         if seed < 40 or size < 150 * 1024 * 1024 or size > 9 * 1024 * 1024 * 1024:
             continue
-        out.append({"title": name, "url": magnet(ih, name), "seed": seed,
-                    "score": score(name, seed, 3000)})
+        out.append({"title": name, "ih": ih, "url": magnet(ih, name),
+                    "seed": seed, "score": score(name, seed, 3000)})
     print(f"movies found: {len(out)}")
     return out
 
@@ -93,7 +107,9 @@ def series():
             continue
         if "720p" not in name and "1080p" not in name:
             continue
-        out.append({"title": name, "url": url, "seed": 100, "score": score(name, 100)})
+        m = IH.search(url)
+        out.append({"title": name, "ih": m.group(1).upper() if m else "",
+                    "url": url, "seed": 100, "score": score(name, 100)})
     print(f"episodes found: {len(out)}")
     return out
 
@@ -112,16 +128,35 @@ def pick():
             break
     return out
 
-def download(url):
+def download(item):
     DL.mkdir(exist_ok=True)
+    src = item.get("url", "")
+    ih = item.get("ih", "")
+    if ih:
+        try:
+            r = requests.get(f"https://itorrents.org/torrent/{ih}.torrent", timeout=30)
+            if r.status_code == 200 and len(r.content) > 500:
+                tf = DL / f"{ih}.torrent"
+                tf.write_bytes(r.content)
+                src = str(tf)
+                print("torrent file fetched, trackers embedded")
+            else:
+                print("itorrents empty, using magnet")
+        except Exception as e:
+            print("itorrents fail:", type(e).__name__, "using magnet")
     cmd = ["aria2c", "-x", "16", "-s", "16", "-k", "1M", "--seed-time=0",
-           "--file-allocation=none", "--bt-max-peers=80", "--bt-stop-timeout=600",
+           "--file-allocation=none", "--bt-max-peers=100", "--bt-stop-timeout=300",
            "--lowest-speed-limit=20K", "--max-tries=2", "--timeout=40",
-           "--summary-interval=60", "-d", str(DL), url]
+           "--enable-dht=true", "--bt-enable-lpd=true", "--enable-peer-exchange=true",
+           "--bt-tracker-connect-timeout=15", "--bt-tracker-timeout=15",
+           "--summary-interval=60", "-d", str(DL), src]
     try:
         subprocess.run(cmd, timeout=5400)
     except subprocess.TimeoutExpired:
         print("aria2 timeout")
+    if list(DL.glob("*.aria2")):
+        print("download incomplete")
+        return None
     files = [f for f in DL.rglob("*") if f.suffix.lower() in VIDEO]
     if not files:
         return None
@@ -202,8 +237,7 @@ async def main():
     forced = os.environ.get("MAGNET", "").strip()
     query = os.environ.get("QUERY", "").strip()
 
-    free = shutil.disk_usage("/").free
-    print("disk free:", human(free))
+    print("disk free:", human(shutil.disk_usage("/").free))
 
     app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN, parse_mode=None)
     async with app:
@@ -223,7 +257,9 @@ async def main():
             sys.exit(1)
 
         if forced:
-            items = [{"title": forced.split("&dn=")[-1][:120] or "Manual", "url": forced}]
+            m = IH.search(forced)
+            items = [{"title": forced.split("&dn=")[-1][:120] or "Manual",
+                      "ih": m.group(1).upper() if m else "", "url": forced}]
         elif query:
             try:
                 r = requests.get("https://apibay.org/q.php",
@@ -231,7 +267,8 @@ async def main():
             except Exception as e:
                 print("search fail:", e); sys.exit(1)
             r = [x for x in r if x.get("info_hash") and x["info_hash"] != "0" * 40][:3]
-            items = [{"title": x["name"], "url": magnet(x["info_hash"], x["name"])} for x in r]
+            items = [{"title": x["name"], "ih": x["info_hash"].upper(),
+                      "url": magnet(x["info_hash"].upper(), x["name"])} for x in r]
             if not items:
                 print("nothing found for", query); return
         else:
@@ -243,7 +280,7 @@ async def main():
             if time.time() - START > 4.5 * 3600:
                 print("time guard"); return
             print("downloading:", it["title"][:90])
-            f = download(it["url"])
+            f = download(it)
             if not f:
                 print("download failed:", it["title"])
                 state["fail"][it["title"]] = state["fail"].get(it["title"], 0) + 1
