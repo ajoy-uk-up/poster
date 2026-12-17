@@ -25,7 +25,7 @@ TMDB = os.environ.get("TMDB_KEY", "")
 QUALITY = os.environ.get("QUALITY", "1080p")
 MAX_MB = int(os.environ.get("MAX_MB", "1800"))
 SERIES = os.environ.get("SERIES", "1") == "1"
-LIMIT = int(os.environ.get("LIMIT", "1"))
+LIMIT = int(os.environ.get("LIMIT", "3"))
 
 STATE = Path("state.json")
 DL = Path("dl")
@@ -176,15 +176,18 @@ def dl_libtorrent(src, url):
         print("add_torrent:", type(e).__name__, str(e)[:150])
         return None
 
-    deadline = time.time() + 1500
+    t0 = time.time()
     last = -1
-    while time.time() < deadline:
+    while time.time() - t0 < 1500:
         s = h.status()
         pct = int(s.progress * 100)
         if pct != last:
             print(f"{pct}% peers={s.num_peers} seeds={s.num_seeds} down={s.download_rate // 1024}KB/s")
             last = pct
         if s.is_seeding or pct >= 100:
+            break
+        if time.time() - t0 > 120 and s.num_peers == 0:
+            print("no peers after 120s, switching engine")
             break
         time.sleep(10)
 
@@ -203,12 +206,12 @@ def dl_aria2(src, url):
     print("using aria2 fallback")
     target = str(src) if src else url
     cmd = ["aria2c", "-x", "16", "-s", "16", "-k", "1M", "--seed-time=0",
-           "--file-allocation=none", "--bt-max-peers=100", "--bt-stop-timeout=300",
+           "--file-allocation=none", "--bt-max-peers=100", "--bt-stop-timeout=240",
            "--enable-dht=true", "--enable-peer-exchange=true",
            "--bt-tracker-connect-timeout=15", "--bt-tracker-timeout=15",
            "-d", str(DL), target]
     try:
-        subprocess.run(cmd, timeout=1800)
+        subprocess.run(cmd, timeout=1200)
     except subprocess.TimeoutExpired:
         print("aria2 timeout")
     if list(DL.glob("*.aria2")):
@@ -306,7 +309,7 @@ async def main():
 
     print("libtorrent:", "yes" if LT_OK else "no", "| disk free:", human(shutil.disk_usage("/").free))
 
-    app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN, parse_mode=None)
+    app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN, parse_mode="disabled")
     async with app:
         me = await app.get_me()
         print("bot:", me.username)
@@ -343,6 +346,8 @@ async def main():
             if not items:
                 print("nothing new"); return
 
+        posted = False
+        fb = False
         for it in items:
             if time.time() - START > 4.5 * 3600:
                 print("time guard"); return
@@ -376,11 +381,24 @@ async def main():
                 state["sent"] += 1
                 save()
                 print("posted:", it["title"])
+                posted = True
                 break
             print("upload failed for this title, trying next")
             ERRORS += 1
 
-    if ERRORS:
+        if not posted and items:
+            first = items[0]
+            try:
+                await app.send_message(
+                    CHANNEL,
+                    f"Could not finish the download this time.\n\n"
+                    f"{first['title']}\n\n{first.get('url','')}")
+                print("posted magnet as fallback")
+                fb = True
+            except Exception as e:
+                print("fallback post failed:", type(e).__name__)
+
+    if ERRORS and not fb:
         sys.exit(1)
 
 asyncio.run(main())
