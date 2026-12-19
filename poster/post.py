@@ -6,17 +6,6 @@ import requests
 from pyrogram import Client
 from pyrogram.errors import FloodWait
 
-try:
-    import libtorrent as lt
-    LT_OK = True
-except ImportError:
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "libtorrent"], check=False)
-    try:
-        import libtorrent as lt
-        LT_OK = True
-    except ImportError:
-        LT_OK = False
-
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 TOKEN = os.environ["BOT_TOKEN"]
@@ -28,7 +17,8 @@ SERIES = os.environ.get("SERIES", "1") == "1"
 LIMIT = int(os.environ.get("LIMIT", "3"))
 
 STATE = Path("state.json")
-DL = Path("dl")
+DL = Path("dl").absolute()
+QB = "http://127.0.0.1:8080"
 VIDEO = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm"}
 JUNK = re.compile(r"\[[^\]]*\]|\([^)]*\)|\.(mkv|mp4|avi|mov)$", re.I)
 TAGS = re.compile(r"\b(1080p|720p|2160p|4k|x264|x265|hevc|bluray|webrip|web-dl|hdrip|brrip|aac|dts|ddp?5\.1|10bit|hindi|dual|esub|esubs|hq|proper|repack|yts|mx)\b", re.I)
@@ -55,6 +45,7 @@ except Exception:
 state.setdefault("fail", {})
 START = time.time()
 ERRORS = 0
+QB_OK = False
 
 def save():
     STATE.write_text(json.dumps(state, indent=2))
@@ -139,77 +130,109 @@ def pick():
             break
     return out
 
-def fetch_torrent(ih):
-    if not ih:
-        return None
+def qb_start():
+    global QB_OK
+    conf = Path.home() / ".config/qBittorrent/qBittorrent.conf"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text(
+        "[LegalNotice]\nAccepted=true\n\n"
+        "[Preferences]\n"
+        "WebUI\\Port=8080\n"
+        "WebUI\\LocalHostAuth=false\n"
+        "WebUI\\CSRFProtection=false\n"
+        f"Downloads\\SavePath={DL}\n"
+        "Downloads\\DiskWriteCacheSize=64\n"
+        "BitTorrent\\MaxActiveDownloads=5\n"
+        "BitTorrent\\MaxActiveTorrents=5\n")
+    DL.mkdir(exist_ok=True)
     try:
-        r = requests.get(f"https://itorrents.org/torrent/{ih}.torrent", timeout=30)
-        if r.status_code == 200 and len(r.content) > 500:
-            p = DL / f"{ih}.torrent"
-            p.write_bytes(r.content)
-            print("torrent file fetched")
-            return p
-        print("itorrents empty")
+        subprocess.Popen(["qbittorrent-nox", "-d"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as e:
-        print("itorrents fail:", type(e).__name__)
-    return None
+        print("qb start fail:", type(e).__name__)
+        return False
+    for _ in range(40):
+        try:
+            if requests.get(QB + "/api/v2/app/version", timeout=3).status_code == 200:
+                QB_OK = True
+                print("qbittorrent ready")
+                return True
+        except Exception:
+            pass
+        time.sleep(1)
+    print("qbittorrent did not start")
+    return False
 
-def dl_libtorrent(src, url):
-    ses = lt.session({"listen_interfaces": "0.0.0.0:6881", "enable_dht": True,
-                      "enable_lsd": True, "enable_upnp": False, "enable_natpmp": False})
-    for host in ("router.bittorrent.com", "router.utorrent.com", "dht.transmissionbt.com"):
-        ses.add_dht_router(host, 6881)
+def qb_download(item):
+    ih = item.get("ih", "")
+    target = f"https://itorrents.org/torrent/{ih}.torrent" if ih else item.get("url", "")
+    print("adding torrent")
     try:
-        if src:
-            ti = lt.torrent_info(str(src))
-            params = lt.add_torrent_params()
-            params.ti = ti
-        else:
-            params = lt.parse_magnet_uri(url)
+        requests.post(QB + "/api/v2/torrents/add",
+                      data={"urls": target, "savepath": str(DL)}, timeout=30)
     except Exception as e:
-        print("bad torrent:", type(e).__name__, str(e)[:150])
+        print("qb add fail:", type(e).__name__)
         return None
-    params.save_path = str(DL)
-    try:
-        h = ses.add_torrent(params)
-    except Exception as e:
-        print("add_torrent:", type(e).__name__, str(e)[:150])
-        return None
+    time.sleep(5)
 
     t0 = time.time()
     last = -1
-    while time.time() - t0 < 1500:
-        s = h.status()
-        pct = int(s.progress * 100)
-        if pct != last:
-            print(f"{pct}% peers={s.num_peers} seeds={s.num_seeds} down={s.download_rate // 1024}KB/s")
-            last = pct
-        if s.is_seeding or pct >= 100:
-            break
-        if time.time() - t0 > 120 and s.num_peers == 0:
-            print("no peers after 120s, switching engine")
-            break
+    stall = 0
+    info = []
+    while time.time() - t0 < 1800:
+        try:
+            info = requests.get(QB + "/api/v2/torrents/info", timeout=20).json()
+        except Exception:
+            info = []
+        if info:
+            t = info[0]
+            pct = int(float(t.get("progress", 0)) * 100)
+            if pct != last:
+                print(f"{pct}% peers={t.get('num_leechs', 0)} seeds={t.get('num_seeds', 0)} "
+                      f"down={int(t.get('dlspeed', 0)) // 1024}KB/s state={t.get('state')}")
+                last = pct
+            if float(t.get("progress", 0)) >= 1:
+                print("download complete")
+                return t
+            if int(t.get("dlspeed", 0)) == 0:
+                stall += 1
+            else:
+                stall = 0
+            if stall > 20:
+                print("stalled 200s")
+                break
         time.sleep(10)
+    return None
 
-    ok = h.status().is_seeding or int(h.status().progress * 100) >= 100
-    ses.remove_torrent(h)
-    if not ok:
-        print("did not finish")
-        return None
-    files = [f for f in DL.rglob("*") if f.suffix.lower() in VIDEO]
+def qb_files(t):
+    p = Path(t.get("content_path") or "")
+    files = []
+    if p.is_dir():
+        files = [f for f in p.rglob("*") if f.suffix.lower() in VIDEO]
+    elif p.is_file() and p.suffix.lower() in VIDEO:
+        files = [p]
+    if not files:
+        files = [f for f in DL.rglob("*") if f.suffix.lower() in VIDEO]
     if not files:
         return None
-    f = max(files, key=lambda x: x.stat().st_size)
-    return f if f.stat().st_size > 100 * 1024 * 1024 else None
+    return max(files, key=lambda x: x.stat().st_size)
 
-def dl_aria2(src, url):
+def qb_clean():
+    try:
+        for t in requests.get(QB + "/api/v2/torrents/info", timeout=20).json():
+            requests.post(QB + "/api/v2/torrents/delete",
+                          data={"hashes": t["hash"], "deleteFiles": "false"}, timeout=20)
+    except Exception:
+        pass
+
+def dl_aria2(item):
     print("using aria2 fallback")
-    target = str(src) if src else url
+    DL.mkdir(exist_ok=True)
     cmd = ["aria2c", "-x", "16", "-s", "16", "-k", "1M", "--seed-time=0",
            "--file-allocation=none", "--bt-max-peers=100", "--bt-stop-timeout=240",
            "--enable-dht=true", "--enable-peer-exchange=true",
            "--bt-tracker-connect-timeout=15", "--bt-tracker-timeout=15",
-           "-d", str(DL), target]
+           "-d", str(DL), item.get("url", "")]
     try:
         subprocess.run(cmd, timeout=1200)
     except subprocess.TimeoutExpired:
@@ -223,15 +246,15 @@ def dl_aria2(src, url):
     return f if f.stat().st_size > 100 * 1024 * 1024 else None
 
 def download(item):
-    DL.mkdir(exist_ok=True)
-    url = item.get("url", "")
-    src = fetch_torrent(item.get("ih", ""))
-    if LT_OK:
-        f = dl_libtorrent(src, url)
-        if f:
-            return f
-        print("libtorrent failed, trying aria2")
-    return dl_aria2(src, url)
+    if QB_OK:
+        t = qb_download(item)
+        if t:
+            f = qb_files(t)
+            qb_clean()
+            if f:
+                return f
+        qb_clean()
+    return dl_aria2(item)
 
 def tmdb(name):
     if not TMDB:
@@ -307,7 +330,8 @@ async def main():
     forced = os.environ.get("MAGNET", "").strip()
     query = os.environ.get("QUERY", "").strip()
 
-    print("libtorrent:", "yes" if LT_OK else "no", "| disk free:", human(shutil.disk_usage("/").free))
+    print("disk free:", human(shutil.disk_usage("/").free))
+    qb_start()
 
     app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN, parse_mode="disabled")
     async with app:
