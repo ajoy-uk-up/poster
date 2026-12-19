@@ -3,7 +3,7 @@ from pathlib import Path
 
 import feedparser
 import requests
-from pyrogram import Client
+from pyrogram import Client, enums
 from pyrogram.errors import FloodWait
 
 API_ID = int(os.environ["API_ID"])
@@ -333,7 +333,7 @@ async def main():
     print("disk free:", human(shutil.disk_usage("/").free))
     qb_start()
 
-    app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN, parse_mode="disabled")
+    app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN, parse_mode=enums.ParseMode.DISABLED)
     async with app:
         me = await app.get_me()
         print("bot:", me.username)
