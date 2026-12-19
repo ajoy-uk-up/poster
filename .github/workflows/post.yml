@@ -49,7 +49,7 @@ jobs:
           TMDB_KEY: ${{ secrets.TMDB_KEY }}
           QUALITY: "720p"
           MAX_MB: "900"
-          SERIES: "0"
+          SERIES: "1"
           LIMIT: ${{ github.event.inputs.limit || '3' }}
           MAGNET: ${{ github.event.inputs.magnet }}
           QUERY: ${{ github.event.inputs.query }}
