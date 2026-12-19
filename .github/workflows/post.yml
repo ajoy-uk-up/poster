@@ -33,13 +33,13 @@ jobs:
       - name: install binaries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends aria2 ffmpeg
-          aria2c --version | head -1
+          sudo apt-get install -y --no-install-recommends aria2 ffmpeg qbittorrent-nox
+          qbittorrent-nox --version
           ffmpeg -version | head -1
       - name: install python deps
         run: |
           python -m pip install --upgrade pip
-          pip install kurigram tgcrypto libtorrent feedparser requests
+          pip install kurigram tgcrypto feedparser requests
       - name: run
         env:
           API_ID: ${{ secrets.API_ID }}
