@@ -47,9 +47,9 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL: ${{ secrets.CHANNEL }}
           TMDB_KEY: ${{ secrets.TMDB_KEY }}
-          QUALITY: "1080p"
-          MAX_MB: "1800"
-          SERIES: "1"
+          QUALITY: "720p"
+          MAX_MB: "900"
+          SERIES: "0"
           LIMIT: ${{ github.event.inputs.limit || '3' }}
           MAGNET: ${{ github.event.inputs.magnet }}
           QUERY: ${{ github.event.inputs.query }}
