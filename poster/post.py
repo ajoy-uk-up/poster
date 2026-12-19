@@ -26,15 +26,15 @@ BAD = re.compile(r"\b(cam|hdcam|hdts|telesync|dvdscr|predvd|sample)\b", re.I)
 IH = re.compile(r"btih:([A-Fa-f0-9]{40}|[A-Za-z2-7]{32})")
 
 TRACKERS = [
+    "https://tracker.gbitt.info/announce",
+    "https://tracker.tamersunion.org:443/announce",
+    "https://tracker1.520.jp:443/announce",
+    "https://tracker.imgoingto.icu:443/announce",
+    "http://tracker.openbittorrent.com:80/announce",
+    "http://tracker.opentrackr.org:1337/announce",
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
     "udp://tracker.torrent.eu.org:451/announce",
-    "udp://open.demonii.com:1337/announce",
-    "udp://tracker.dler.org:6969/announce",
-    "udp://exodus.desync.com:6969/announce",
-    "udp://tracker.openbittorrent.com:6969/announce",
-    "http://tracker.openbittorrent.com:80/announce",
-    "https://tracker1.520.jp:443/announce",
     "udp://open.dstud.io:6969/announce",
 ]
 
@@ -164,22 +164,32 @@ def qb_start():
     return False
 
 def qb_download(item):
-    ih = item.get("ih", "")
-    target = f"https://itorrents.org/torrent/{ih}.torrent" if ih else item.get("url", "")
+    url = item.get("url", "")
     print("adding torrent")
     try:
         requests.post(QB + "/api/v2/torrents/add",
-                      data={"urls": target, "savepath": str(DL)}, timeout=30)
+                      data={"urls": url, "savepath": str(DL)}, timeout=30)
     except Exception as e:
         print("qb add fail:", type(e).__name__)
         return None
-    time.sleep(5)
+    time.sleep(6)
+
+    try:
+        hashes = [t["hash"] for t in requests.get(QB + "/api/v2/torrents/info", timeout=20).json()]
+        for h in hashes:
+            requests.post(QB + "/api/v2/torrents/addTrackers",
+                          data={"hash": h, "urls": "\n".join(TRACKERS)}, timeout=20)
+        if hashes:
+            requests.post(QB + "/api/v2/torrents/reannounce",
+                          data={"hashes": "|".join(hashes)}, timeout=20)
+        print("trackers added, reannounced")
+    except Exception as e:
+        print("tracker add fail:", type(e).__name__)
 
     t0 = time.time()
     last = -1
     stall = 0
-    info = []
-    while time.time() - t0 < 1800:
+    while time.time() - t0 < 900:
         try:
             info = requests.get(QB + "/api/v2/torrents/info", timeout=20).json()
         except Exception:
@@ -198,8 +208,8 @@ def qb_download(item):
                 stall += 1
             else:
                 stall = 0
-            if stall > 20:
-                print("stalled 200s")
+            if stall > 15:
+                print("stalled 150s")
                 break
         time.sleep(10)
     return None
