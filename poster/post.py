@@ -11,8 +11,8 @@ API_HASH = os.environ["API_HASH"]
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = os.environ["CHANNEL"].strip()
 TMDB = os.environ.get("TMDB_KEY", "")
-QUALITY = os.environ.get("QUALITY", "1080p")
-MAX_MB = int(os.environ.get("MAX_MB", "1800"))
+QUALITY = os.environ.get("QUALITY", "720p")
+MAX_MB = int(os.environ.get("MAX_MB", "900"))
 SERIES = os.environ.get("SERIES", "1") == "1"
 LIMIT = int(os.environ.get("LIMIT", "3"))
 
@@ -24,6 +24,8 @@ JUNK = re.compile(r"\[[^\]]*\]|\([^)]*\)|\.(mkv|mp4|avi|mov)$", re.I)
 TAGS = re.compile(r"\b(1080p|720p|2160p|4k|x264|x265|hevc|bluray|webrip|web-dl|hdrip|brrip|aac|dts|ddp?5\.1|10bit|hindi|dual|esub|esubs|hq|proper|repack|yts|mx)\b", re.I)
 BAD = re.compile(r"\b(cam|hdcam|hdts|telesync|dvdscr|predvd|sample)\b", re.I)
 IH = re.compile(r"btih:([A-Fa-f0-9]{40}|[A-Za-z2-7]{32})")
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
 
 TRACKERS = [
     "https://tracker.gbitt.info/announce",
@@ -72,33 +74,48 @@ def score(name, seed, base=0):
         s += 8000
     return s
 
-def movies():
-    try:
-        data = requests.get("https://apibay.org/precompiled/data_top100_207.json", timeout=30).json()
-    except Exception as e:
-        print("apibay fail:", e); return []
+def parse(data, base):
     out = []
     for t in data:
-        ih = t.get("info_hash", "").upper()
+        ih = (t.get("info_hash") or "").upper()
         if not ih or ih == "0" * 40:
             continue
-        name = t["name"]
-        if BAD.search(name):
+        name = t.get("name") or ""
+        if not name or BAD.search(name):
             continue
         size = int(t.get("size") or 0)
         seed = int(t.get("seeders") or 0)
         if seed < 40 or size < 150 * 1024 * 1024 or size > 9 * 1024 * 1024 * 1024:
             continue
         out.append({"title": name, "ih": ih, "url": magnet(ih, name),
-                    "seed": seed, "score": score(name, seed, 3000)})
-    print(f"movies found: {len(out)}")
+                    "seed": seed, "score": score(name, seed, base)})
     return out
+
+def movies():
+    sources = [
+        ("https://apibay.org/precompiled/data_top100_207.json", None),
+        ("https://apibay.org/q.php", {"q": "", "cat": "207"}),
+        ("https://apibay.org/q.php", {"q": "2026", "cat": "207"}),
+    ]
+    for url, params in sources:
+        try:
+            r = requests.get(url, params=params, headers=UA, timeout=30)
+            print("source:", url.rsplit("/", 1)[-1], r.status_code, len(r.content))
+            j = r.json()
+            if isinstance(j, list) and j:
+                out = parse(j, 6000)
+                print(f"movies found: {len(out)}")
+                return out
+        except Exception as e:
+            print("source fail:", type(e).__name__, str(e)[:80])
+    print("all movie sources failed")
+    return []
 
 def series():
     if not SERIES:
         return []
     try:
-        feed = feedparser.parse("https://eztvx.to/ezrss.xml", agent="Mozilla/5.0")
+        feed = feedparser.parse("https://eztvx.to/ezrss.xml", agent=UA["User-Agent"])
     except Exception as e:
         print("eztv fail:", e); return []
     out = []
@@ -143,7 +160,9 @@ def qb_start():
         f"Downloads\\SavePath={DL}\n"
         "Downloads\\DiskWriteCacheSize=64\n"
         "BitTorrent\\MaxActiveDownloads=5\n"
-        "BitTorrent\\MaxActiveTorrents=5\n")
+        "BitTorrent\\MaxActiveTorrents=5\n"
+        "Connection\\PortRangeMin=6881\n"
+        "Connection\\UPnP=true\n")
     DL.mkdir(exist_ok=True)
     try:
         subprocess.Popen(["qbittorrent-nox", "-d"],
@@ -164,11 +183,10 @@ def qb_start():
     return False
 
 def qb_download(item):
-    url = item.get("url", "")
     print("adding torrent")
     try:
         requests.post(QB + "/api/v2/torrents/add",
-                      data={"urls": url, "savepath": str(DL)}, timeout=30)
+                      data={"urls": item.get("url", ""), "savepath": str(DL)}, timeout=30)
     except Exception as e:
         print("qb add fail:", type(e).__name__)
         return None
@@ -273,12 +291,13 @@ def tmdb(name):
     kind = "tv" if tv else "movie"
     try:
         r = requests.get(f"https://api.themoviedb.org/3/search/{kind}",
-                         params={"api_key": TMDB, "query": clean(name)}, timeout=25).json()
+                         params={"api_key": TMDB, "query": clean(name)},
+                         headers=UA, timeout=25).json()
         if not r.get("results"):
             return {}
         d = r["results"][0]
         det = requests.get(f"https://api.themoviedb.org/3/{kind}/{d['id']}",
-                           params={"api_key": TMDB}, timeout=25).json()
+                           params={"api_key": TMDB}, headers=UA, timeout=25).json()
         return {"title": d.get("title") or d.get("name"),
                 "year": (d.get("release_date") or d.get("first_air_date") or "")[:4],
                 "rating": round(d.get("vote_average") or 0, 1),
@@ -343,7 +362,8 @@ async def main():
     print("disk free:", human(shutil.disk_usage("/").free))
     qb_start()
 
-    app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN, parse_mode=enums.ParseMode.DISABLED)
+    app = Client("poster", api_id=API_ID, api_hash=API_HASH, bot_token=TOKEN,
+                 parse_mode=enums.ParseMode.DISABLED)
     async with app:
         me = await app.get_me()
         print("bot:", me.username)
@@ -367,7 +387,8 @@ async def main():
         elif query:
             try:
                 r = requests.get("https://apibay.org/q.php",
-                                 params={"q": query, "cat": "207"}, timeout=30).json()
+                                 params={"q": query, "cat": "207"},
+                                 headers=UA, timeout=30).json()
             except Exception as e:
                 print("search fail:", e); sys.exit(1)
             r = [x for x in r if x.get("info_hash") and x["info_hash"] != "0" * 40][:3]
@@ -396,7 +417,7 @@ async def main():
             m = tmdb(it["title"]) or {}
             poster = DL / "_p.jpg"
             if m.get("poster"):
-                try: poster.write_bytes(requests.get(m["poster"], timeout=25).content)
+                try: poster.write_bytes(requests.get(m["poster"], headers=UA, timeout=25).content)
                 except Exception: pass
 
             parts = split(f)
